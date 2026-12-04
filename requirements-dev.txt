@@ -1,0 +1,4 @@
+# 测试/演示用的额外依赖（运行服务本身只需要 requirements.txt）
+-r requirements.txt
+httpx>=0.27
+pytest>=8.0

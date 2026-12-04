@@ -1,4 +1,13 @@
-"""SQLite 存储层（标准库 sqlite3，WAL 模式）。"""
+"""SQLite 存储层（标准库 sqlite3，WAL 模式）。
+
+事务约定：
+- 连接使用 autocommit（isolation_level=None），一切写入都包在
+  `transaction()` 里：默认 `BEGIN IMMEDIATE`（进入即占写锁，检查+写入原子），
+  只读快照用 `immediate=False`（WAL 下不阻塞写、读到一致快照）。
+- `upsert_plan` / `insert_actual` / `add_violation` 只执行语句、不提交，
+  由调用方用 `transaction()` 把多步写入包成一个原子单元（全部生效或全部回滚）。
+- `busy_timeout` 让并发写短暂等待而不是立刻报 database is locked。
+"""
 from __future__ import annotations
 
 import json
@@ -75,20 +84,24 @@ def _now() -> str:
 def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
     path = db_path or DEFAULT_DB_PATH
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    conn = sqlite3.connect(path)
+    # autocommit：事务边界全部由 transaction() 显式控制
+    conn = sqlite3.connect(path, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
+    # 并发写短暂等待（WAL 单写者），避免瞬态 database is locked
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA)
-    conn.commit()
 
 
 @contextmanager
-def transaction(conn: sqlite3.Connection):
+def transaction(conn: sqlite3.Connection, *, immediate: bool = True):
+    """显式事务：immediate=True 占写锁（检查+写入原子）；False 为只读快照。"""
+    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     try:
         yield conn
         conn.commit()
@@ -156,17 +169,17 @@ def get_directions(conn: sqlite3.Connection, interpreter_id: int) -> set[tuple[s
 # ---------- plans ----------
 
 def upsert_plan(conn: sqlite3.Connection, cid: int, slot: int, plan: dict) -> None:
-    with transaction(conn):
-        conn.execute(
-            """INSERT INTO plans(conference_id, slot, plan_json, feasible, missing_json)
-               VALUES (?,?,?,?,?)
-               ON CONFLICT(conference_id, slot) DO UPDATE SET
-                 plan_json=excluded.plan_json,
-                 feasible=excluded.feasible,
-                 missing_json=excluded.missing_json""",
-            (cid, slot, json.dumps(plan, ensure_ascii=False),
-             1 if plan["feasible"] else 0, json.dumps(plan["missing_channels"])),
-        )
+    """写入一节计划（不提交；调用方负责事务）。"""
+    conn.execute(
+        """INSERT INTO plans(conference_id, slot, plan_json, feasible, missing_json)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(conference_id, slot) DO UPDATE SET
+             plan_json=excluded.plan_json,
+             feasible=excluded.feasible,
+             missing_json=excluded.missing_json""",
+        (cid, slot, json.dumps(plan, ensure_ascii=False),
+         1 if plan["feasible"] else 0, json.dumps(plan["missing_channels"])),
+    )
 
 
 def get_plans(conn: sqlite3.Connection, cid: int) -> list[sqlite3.Row]:
@@ -189,30 +202,38 @@ def list_actuals(conn: sqlite3.Connection, cid: int) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def count_actuals(conn: sqlite3.Connection, cid: int) -> int:
+    """已确认实录数：排班输入的版本号（每入账一节实录即 +1）。"""
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM actuals WHERE conference_id=?", (cid,)
+    ).fetchone()
+    return row["n"]
+
+
 def insert_actual(conn: sqlite3.Connection, cid: int, slot: int, entries: list[dict],
                   relay_channels: list[str], missing_channels: list[str],
                   changes: Optional[int]) -> None:
-    with transaction(conn):
-        conn.execute(
-            """INSERT INTO actuals(conference_id, slot, entries_json, relay_json,
-                                   missing_json, changes_from_prev, confirmed_at)
-               VALUES (?,?,?,?,?,?,?)""",
-            (cid, slot, json.dumps(entries, ensure_ascii=False),
-             json.dumps(relay_channels), json.dumps(missing_channels),
-             changes, _now()),
-        )
+    """写入一节实录（不提交；调用方负责事务）。"""
+    conn.execute(
+        """INSERT INTO actuals(conference_id, slot, entries_json, relay_json,
+                               missing_json, changes_from_prev, confirmed_at)
+           VALUES (?,?,?,?,?,?,?)""",
+        (cid, slot, json.dumps(entries, ensure_ascii=False),
+         json.dumps(relay_channels), json.dumps(missing_channels),
+         changes, _now()),
+    )
 
 
 # ---------- violations ----------
 
 def add_violation(conn: sqlite3.Connection, cid: int, slot: int, code: str,
                   detail: str, payload: Any) -> None:
-    with transaction(conn):
-        conn.execute(
-            """INSERT INTO violations(conference_id, slot, code, detail, payload_json, created_at)
-               VALUES (?,?,?,?,?,?)""",
-            (cid, slot, code, detail, json.dumps(payload, ensure_ascii=False, default=str), _now()),
-        )
+    """写入一条违规/缺班留痕（不提交；调用方负责事务）。"""
+    conn.execute(
+        """INSERT INTO violations(conference_id, slot, code, detail, payload_json, created_at)
+           VALUES (?,?,?,?,?,?)""",
+        (cid, slot, code, detail, json.dumps(payload, ensure_ascii=False, default=str), _now()),
+    )
 
 
 def list_violations(conn: sqlite3.Connection, cid: int) -> list[sqlite3.Row]:
